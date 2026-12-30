@@ -4,12 +4,20 @@ from uuid import UUID
 
 from pydantic import AnyUrl
 
-from .exceptions import ReferenceError, TypeError
+from .exceptions import ReferenceError, SchemaError, TypeError
 from .interfaces import IReferenceResolver, ITypeResolver
 
 
 class TypeResolver(ITypeResolver):
     """Resolves JSON Schema types to Pydantic types"""
+
+    def __init__(
+        self,
+        reference_resolver: Optional[IReferenceResolver] = None,
+        max_depth: int = 100,
+    ):
+        self.reference_resolver = reference_resolver
+        self.max_depth = max_depth
 
     def resolve_type(
         self,
@@ -18,15 +26,29 @@ class TypeResolver(ITypeResolver):
         allow_undefined_array_items: bool = False,
         allow_undefined_type: bool = False,
         populate_by_name: bool = False,
+        _depth: int = 0,
+        _active_refs: Optional[Set[str]] = None,
     ) -> Any:
         """Get the Pydantic field type for a JSON schema field."""
         if not isinstance(schema, dict):
             raise TypeError(f"Invalid schema: expected dict, got {type(schema)}")
 
+        if _depth >= self.max_depth:
+            raise SchemaError(
+                f"Schema exceeds maximum allowed recursion depth ({self.max_depth})"
+            )
+
+        if _active_refs is None:
+            _active_refs = set()
+
         # Handle references first
         if "$ref" in schema:
-            reference_resolver = ReferenceResolver()
-            schema = reference_resolver.resolve_ref(schema["$ref"], schema, root_schema)
+            ref = schema["$ref"]
+            if ref in _active_refs:
+                raise ReferenceError(f"Circular reference detected: {ref}")
+            _active_refs = _active_refs | {ref}
+            resolver = self.reference_resolver or ReferenceResolver()
+            schema = resolver.resolve_ref(ref, schema, root_schema)
 
         if "const" in schema:
             if schema["const"] is None:
@@ -51,6 +73,9 @@ class TypeResolver(ITypeResolver):
                             root_schema=root_schema,
                             allow_undefined_array_items=allow_undefined_array_items,
                             allow_undefined_type=allow_undefined_type,
+                            populate_by_name=populate_by_name,
+                            _depth=_depth + 1,
+                            _active_refs=_active_refs,
                         )
                     ]
                 else:
@@ -61,6 +86,9 @@ class TypeResolver(ITypeResolver):
                             root_schema=root_schema,
                             allow_undefined_array_items=allow_undefined_array_items,
                             allow_undefined_type=allow_undefined_type,
+                            populate_by_name=populate_by_name,
+                            _depth=_depth + 1,
+                            _active_refs=_active_refs,
                         )
                         for t in other_types
                     ]
@@ -74,6 +102,9 @@ class TypeResolver(ITypeResolver):
                         root_schema=root_schema,
                         allow_undefined_array_items=allow_undefined_array_items,
                         allow_undefined_type=allow_undefined_type,
+                        populate_by_name=populate_by_name,
+                        _depth=_depth + 1,
+                        _active_refs=_active_refs,
                     )
                 else:
                     # Multiple types without null: Union[type1, type2, ...]
@@ -83,6 +114,9 @@ class TypeResolver(ITypeResolver):
                             root_schema=root_schema,
                             allow_undefined_array_items=allow_undefined_array_items,
                             allow_undefined_type=allow_undefined_type,
+                            populate_by_name=populate_by_name,
+                            _depth=_depth + 1,
+                            _active_refs=_active_refs,
                         )
                         for t in types
                     ]
@@ -115,11 +149,15 @@ class TypeResolver(ITypeResolver):
                     raise TypeError("Array type must specify 'items' schema")
 
             # Handle references in array items
+            next_active_refs = _active_refs
             if isinstance(items_schema, dict) and "$ref" in items_schema:
-                # We need to resolve the reference before proceeding
-                reference_resolver = ReferenceResolver()
-                items_schema = reference_resolver.resolve_ref(
-                    items_schema["$ref"], items_schema, root_schema
+                item_ref = items_schema["$ref"]
+                if item_ref in next_active_refs:
+                    raise ReferenceError(f"Circular reference detected: {item_ref}")
+                next_active_refs = next_active_refs | {item_ref}
+                resolver = self.reference_resolver or ReferenceResolver()
+                items_schema = resolver.resolve_ref(
+                    item_ref, items_schema, root_schema
                 )
 
             item_type = self.resolve_type(
@@ -127,6 +165,9 @@ class TypeResolver(ITypeResolver):
                 root_schema=root_schema,
                 allow_undefined_array_items=allow_undefined_array_items,
                 allow_undefined_type=allow_undefined_type,
+                populate_by_name=populate_by_name,
+                _depth=_depth + 1,
+                _active_refs=next_active_refs,
             )
             if schema.get("uniqueItems", False):
                 return Set[item_type]
@@ -165,9 +206,31 @@ class ReferenceResolver(IReferenceResolver):
     def __init__(self):
         self._processing_refs: Set[str] = set()
 
+    def resolve_pointer(self, ref: str, root_schema: dict) -> Any:
+        """Resolve a single local JSON Pointer without following chained $ref targets."""
+        if not isinstance(ref, str) or not ref.startswith("#"):
+            raise ReferenceError("Only local references (#/...) are supported")
+
+        # Split the reference path and navigate through the schema
+        path = ref.split("/")[1:]  # Remove the '#' and split
+        current = root_schema
+
+        # Navigate through the schema
+        for part in path:
+            # Handle JSON Pointer escaping
+            part = part.replace("~1", "/").replace("~0", "~")
+            try:
+                if not isinstance(current, dict):
+                    raise ReferenceError(f"Invalid reference path: {ref}")
+                current = current[part]
+            except KeyError:
+                raise ReferenceError(f"Invalid reference path: {ref}")
+
+        return current
+
     def resolve_ref(self, ref: str, schema: dict, root_schema: dict) -> Any:
         """Resolve a JSON Schema $ref."""
-        if not ref.startswith("#"):
+        if not isinstance(ref, str) or not ref.startswith("#"):
             raise ReferenceError("Only local references (#/...) are supported")
 
         if ref in self._processing_refs:
@@ -175,18 +238,7 @@ class ReferenceResolver(IReferenceResolver):
 
         self._processing_refs.add(ref)
         try:
-            # Split the reference path and navigate through the schema
-            path = ref.split("/")[1:]  # Remove the '#' and split
-            current = root_schema
-
-            # Navigate through the schema
-            for part in path:
-                # Handle JSON Pointer escaping
-                part = part.replace("~1", "/").replace("~0", "~")
-                try:
-                    current = current[part]
-                except KeyError:
-                    raise ReferenceError(f"Invalid reference path: {ref}")
+            current = self.resolve_pointer(ref, root_schema)
 
             # If we find another reference, resolve it
             if isinstance(current, dict) and "$ref" in current:
