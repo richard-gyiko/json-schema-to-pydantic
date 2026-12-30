@@ -1,4 +1,5 @@
-from typing import Annotated, Any, Dict, ForwardRef, List, Optional, Set, Type, TypeVar
+from contextlib import contextmanager
+from typing import Annotated, Any, Dict, ForwardRef, Iterator, List, Optional, Set, Type, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, create_model
 
@@ -118,14 +119,44 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 "Duplicate predefined refs found in both predefined_models and predefined_refs: "
                 f"{overlap_list}. Use only one mapping per ref."
             )
-        # Track models being built to handle recursive references
-        self._model_cache: Dict[str, Type[BaseModel]] = dict(validated_predefined_models)
-        self._ref_type_cache: Dict[str, Any] = dict(validated_predefined_refs)
+        # Store immutable predefined mappings separately from per-build state
+        self._predefined_models: Dict[str, Type[BaseModel]] = dict(validated_predefined_models)
+        self._predefined_refs: Dict[str, Any] = dict(validated_predefined_refs)
+        self._predefined_ref_root_models: Dict[str, Type[BaseModel]] = {}
+        self._build_depth: int = 0
+        # Track models being built to handle recursive references (reset per top-level build)
+        self._model_cache: Dict[str, Type[BaseModel]] = {}
+        self._ref_type_cache: Dict[str, Any] = {}
         self._building_models: Set[str] = set()
-        self._resolved_ref_types: Dict[str, Any] = dict()
+        self._resolved_ref_types: Dict[str, Any] = {}
         self._models_to_rebuild: Set[Type[BaseModel]] = set()
         self._forward_ref_names: Dict[str, str] = {}
         self._forward_ref_counter: int = 0
+        self._reset_build_state()
+
+    def _reset_build_state(self) -> None:
+        """Reset all per-build state, re-seeding caches from predefined mappings."""
+        self._model_cache = dict(self._predefined_models)
+        self._ref_type_cache = dict(self._predefined_refs)
+        self._building_models = set()
+        self._resolved_ref_types = {}
+        self._models_to_rebuild = set()
+        self._forward_ref_names = {}
+        self._forward_ref_counter = 0
+
+    @contextmanager
+    def _build_scope(self) -> Iterator[None]:
+        """Isolate per-build state across top-level create_pydantic_model() calls."""
+        is_top_level = self._build_depth == 0
+        if is_top_level:
+            self._reset_build_state()
+        self._build_depth += 1
+        try:
+            yield
+        finally:
+            self._build_depth -= 1
+            if is_top_level:
+                self._reset_build_state()
 
     def _get_forward_ref(self, ref: str) -> ForwardRef:
         """Return a safe, generated ForwardRef placeholder for an in-progress $ref."""
@@ -232,9 +263,14 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
     def _create_predefined_type_root_model(self, ref: str) -> Type[T]:
         """Wrap a predefined non-model ref type into a RootModel for top-level $ref schemas."""
+        cached_model = self._predefined_ref_root_models.get(ref)
+        if cached_model is not None:
+            return cached_model
         value_type = self._ref_type_cache[ref]
         title = self._get_ref_title(ref)
-        return type(title, (RootModel[value_type],), {})
+        model = type(title, (RootModel[value_type],), {})
+        self._predefined_ref_root_models[ref] = model
+        return model
 
     def create_pydantic_model(
         self,
@@ -259,33 +295,76 @@ class PydanticModelBuilder(IModelBuilder[T]):
         Returns:
             A Pydantic model class
         """
+        with self._build_scope():
+            return self._create_pydantic_model(
+                schema=schema,
+                root_schema=root_schema,
+                allow_undefined_array_items=allow_undefined_array_items,
+                allow_undefined_type=allow_undefined_type,
+                populate_by_name=populate_by_name,
+                _schema_ref=_schema_ref,
+            )
+
+    def _create_pydantic_model(
+        self,
+        schema: Dict[str, Any],
+        root_schema: Optional[Dict[str, Any]] = None,
+        allow_undefined_array_items: bool = False,
+        allow_undefined_type: bool = False,
+        populate_by_name: bool = False,
+        _schema_ref: Optional[str] = None,
+    ) -> Type[T]:
         if root_schema is None:
             root_schema = schema
 
         # Store the original ref if present for tracking
         # Use the passed ref or extract from schema
         original_ref = _schema_ref or schema.get("$ref")
+        added_to_building = False
 
-        # Handle references
-        if "$ref" in schema:
-            # Check if we've already built this model
-            if original_ref in self._model_cache:
-                return self._model_cache[original_ref]
-            if original_ref in self._ref_type_cache:
-                predefined_model = self._create_predefined_type_root_model(original_ref)
-                self._model_cache[original_ref] = predefined_model
-                return predefined_model
+        try:
+            # Handle references
+            if "$ref" in schema:
+                # Check if we've already built this model
+                if original_ref in self._model_cache:
+                    return self._model_cache[original_ref]
+                if original_ref in self._ref_type_cache:
+                    predefined_model = self._create_predefined_type_root_model(original_ref)
+                    self._model_cache[original_ref] = predefined_model
+                    return predefined_model
 
-            # Mark this ref as being built
-            if original_ref:
-                self._building_models.add(original_ref)
+                # Mark this ref as being built
+                if original_ref and original_ref not in self._building_models:
+                    self._building_models.add(original_ref)
+                    added_to_building = True
 
-            schema = self.reference_resolver.resolve_ref(
-                schema["$ref"],
-                schema,
-                root_schema,
+                schema = self.reference_resolver.resolve_ref(
+                    schema["$ref"],
+                    schema,
+                    root_schema,
+                )
+
+            return self._create_model_from_resolved_schema(
+                schema=schema,
+                root_schema=root_schema,
+                allow_undefined_array_items=allow_undefined_array_items,
+                allow_undefined_type=allow_undefined_type,
+                populate_by_name=populate_by_name,
+                original_ref=original_ref,
             )
+        finally:
+            if added_to_building and original_ref:
+                self._building_models.discard(original_ref)
 
+    def _create_model_from_resolved_schema(
+        self,
+        schema: Dict[str, Any],
+        root_schema: Dict[str, Any],
+        allow_undefined_array_items: bool,
+        allow_undefined_type: bool,
+        populate_by_name: bool,
+        original_ref: Optional[str],
+    ) -> Type[T]:
         # Handle combiners
         if "allOf" in schema:
             result = self.combiner_handler.handle_all_of(
@@ -635,10 +714,10 @@ class PydanticModelBuilder(IModelBuilder[T]):
             # Mark this ref as being built before resolving
             self._building_models.add(original_ref)
 
-            resolved_schema = self.reference_resolver.resolve_ref(
-                field_schema["$ref"], field_schema, root_schema
-            )
             try:
+                resolved_schema = self.reference_resolver.resolve_ref(
+                    field_schema["$ref"], field_schema, root_schema
+                )
                 field_type = self._resolve_field_schema_type(
                     resolved_schema,
                     root_schema,
