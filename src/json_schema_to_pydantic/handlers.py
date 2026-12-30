@@ -1,4 +1,4 @@
-from typing import Annotated, Any, Callable, Dict, List, Literal, Type, Union
+from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Type, Union
 
 from pydantic import (
     BaseModel,
@@ -29,6 +29,7 @@ class CombinerHandler(ICombinerHandler):
         recursive_field_builder: Callable,
         field_info_builder: Callable,
         name_sanitizer: Callable,
+        model_registrar: Optional[Callable[[Type[BaseModel]], None]] = None,
     ):
         # Store injected dependencies
         self.type_resolver = type_resolver
@@ -38,6 +39,7 @@ class CombinerHandler(ICombinerHandler):
         self.recursive_field_builder = recursive_field_builder
         self.field_info_builder = field_info_builder
         self.name_sanitizer = name_sanitizer
+        self.model_registrar = model_registrar
 
     def handle_all_of(
         self,
@@ -94,11 +96,14 @@ class CombinerHandler(ICombinerHandler):
             field_info = self.field_info_builder(prop_schema, name in required_fields, alias=alias)
             field_definitions[sanitized_name] = (field_type, field_info)
 
-        return create_model(
+        model = create_model(
             "AllOfModel",
             __config__=ConfigDict(extra="forbid", populate_by_name=populate_by_name),
             **field_definitions,
         )
+        if self.model_registrar is not None:
+            self.model_registrar(model)
+        return model
 
     def handle_any_of(
         self,
@@ -279,17 +284,22 @@ class CombinerHandler(ICombinerHandler):
                 __config__=ConfigDict(extra="forbid", populate_by_name=populate_by_name),
                 **fields,
             )
+            if self.model_registrar is not None:
+                self.model_registrar(variant_model)
             variant_models[type_const] = variant_model
 
         # Always wrap in RootModel for consistent access pattern
         if len(variant_models) == 1:
-            return RootModel[list(variant_models.values())[0]]
+            root_model = RootModel[list(variant_models.values())[0]]
         else:
             union_type = Annotated[
                 Union[tuple(variant_models.values())],
                 Discriminator(discriminator="type"),
             ]
-            return RootModel[union_type]
+            root_model = RootModel[union_type]
+        if self.model_registrar is not None:
+            self.model_registrar(root_model)
+        return root_model
 
     def _handle_union(
         self,
