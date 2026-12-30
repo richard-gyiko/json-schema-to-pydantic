@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+import inspect
 from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Optional, Type, Union
 
 from pydantic import (
@@ -49,10 +50,50 @@ class CombinerHandler(ICombinerHandler):
         self.ref_building_context = ref_building_context
         self.model_cacher = model_cacher
         self.node_budget_hook = node_budget_hook
+        self._recursive_builder_supports_apply_constraints = (
+            self._check_supports_apply_constraints(recursive_field_builder)
+        )
 
     def _charge_node(self) -> None:
         if self.node_budget_hook is not None:
             self.node_budget_hook()
+
+    @staticmethod
+    def _check_supports_apply_constraints(callback: Callable) -> bool:
+        try:
+            params = inspect.signature(callback).parameters
+        except (TypeError, ValueError):
+            return False
+        return "apply_constraints" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
+    def _build_field_type(
+        self,
+        schema: Dict[str, Any],
+        root_schema: Dict[str, Any],
+        allow_undefined_array_items: bool,
+        allow_undefined_type: bool,
+        populate_by_name: bool,
+        *,
+        apply_constraints: bool,
+    ) -> Any:
+        if self._recursive_builder_supports_apply_constraints:
+            return self.recursive_field_builder(
+                schema,
+                root_schema,
+                allow_undefined_array_items,
+                allow_undefined_type,
+                populate_by_name,
+                apply_constraints=apply_constraints,
+            )
+        return self.recursive_field_builder(
+            schema,
+            root_schema,
+            allow_undefined_array_items,
+            allow_undefined_type,
+            populate_by_name,
+        )
 
     def handle_all_of(
         self,
@@ -127,12 +168,13 @@ class CombinerHandler(ICombinerHandler):
         field_definitions = {}
         for name, prop_schema in merged_properties.items():
             sanitized_name, alias = self.name_sanitizer(name, set(merged_properties))
-            field_type = self.recursive_field_builder(
+            field_type = self._build_field_type(
                 prop_schema,
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
                 populate_by_name,
+                apply_constraints=False,
             )
             field_info = self.field_info_builder(prop_schema, name in required_fields, alias=alias)
             field_definitions[sanitized_name] = (field_type, field_info)
@@ -351,12 +393,13 @@ class CombinerHandler(ICombinerHandler):
                         )
                     elif "oneOf" in prop_schema:
                         sanitized_name, alias = self.name_sanitizer(name, set(properties))
-                        field_type = self.recursive_field_builder(
+                        field_type = self._build_field_type(
                             prop_schema,
                             root_schema,
                             allow_undefined_array_items,
                             allow_undefined_type,
                             populate_by_name,
+                            apply_constraints=False,
                         )
                         field_info = self.field_info_builder(
                             prop_schema, name in required, alias=alias
@@ -364,12 +407,13 @@ class CombinerHandler(ICombinerHandler):
                         fields[sanitized_name] = (field_type, field_info)
                     elif name != "type":
                         sanitized_name, alias = self.name_sanitizer(name, set(properties))
-                        field_type = self.recursive_field_builder(
+                        field_type = self._build_field_type(
                             prop_schema,
                             root_schema,
                             allow_undefined_array_items,
                             allow_undefined_type,
                             populate_by_name,
+                            apply_constraints=False,
                         )
                         field_info = self.field_info_builder(
                             prop_schema, name in required, alias=alias
