@@ -778,6 +778,8 @@ class PydanticModelBuilder(IModelBuilder[T]):
         # Handle default value
         if "default" in field_schema:
             field_kwargs["default"] = field_schema["default"]
+            if field_schema["default"] is not None:
+                field_kwargs["validate_default"] = True
         elif not required:
             field_kwargs["default"] = None
 

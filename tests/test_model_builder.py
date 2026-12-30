@@ -795,3 +795,122 @@ def test_combiner_ref_referenced_multiple_times_in_nested_model():
     )
     instance = model(python={"python_binary": "python3", "custom_tools": ["ruff"]})
     assert instance.python.custom_tools == ["ruff"]
+
+
+def test_ref_model_field_default_validated_as_model_instance():
+    """Reproduction from issue #52: $ref object default should be a model instance, not a raw dict."""
+    import warnings
+
+    schema = {
+        "title": "Config",
+        "type": "object",
+        "properties": {
+            "inner": {
+                "$ref": "#/$defs/Inner",
+                "default": {"name": "x"},
+            },
+        },
+        "$defs": {
+            "Inner": {
+                "type": "object",
+                "properties": {"name": {"type": "string", "default": "x"}},
+            },
+        },
+    }
+
+    Config = PydanticModelBuilder().create_pydantic_model(schema)
+    Inner = Config.model_fields["inner"].annotation
+
+    config1 = Config()
+    config2 = Config()
+    assert isinstance(config1.inner, Inner)
+    assert config1.inner.name == "x"
+    # Mutable defaults should not be shared across model instances
+    assert config1.inner is not config2.inner
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert config1.model_dump() == {"inner": {"name": "x"}}
+
+
+def test_inline_nested_object_and_list_defaults_validated():
+    """Inline object defaults and list-of-model defaults should be validated into model instances."""
+    import warnings
+
+    schema = {
+        "title": "Root",
+        "type": "object",
+        "properties": {
+            "nested": {
+                "type": "object",
+                "properties": {"count": {"type": "integer"}},
+                "default": {"count": 3},
+            },
+            "items": {
+                "type": "array",
+                "items": {"$ref": "#/$defs/Item"},
+                "default": [{"label": "a"}, {"label": "b"}],
+            },
+            "nullable_default": {
+                "type": "string",
+                "default": None,
+            },
+        },
+        "$defs": {
+            "Item": {
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+            }
+        },
+    }
+
+    Root = PydanticModelBuilder().create_pydantic_model(schema)
+    Nested = Root.model_fields["nested"].annotation
+    Item = Root.model_fields["items"].annotation.__args__[0]
+
+    inst = Root()
+    assert isinstance(inst.nested, Nested)
+    assert inst.nested.count == 3
+    assert all(isinstance(it, Item) for it in inst.items)
+    assert [it.label for it in inst.items] == ["a", "b"]
+    assert inst.nullable_default is None
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert inst.model_dump() == {
+            "nested": {"count": 3},
+            "items": [{"label": "a"}, {"label": "b"}],
+            "nullable_default": None,
+        }
+
+
+def test_recursive_ref_model_default_validated():
+    """Recursive $ref model fields with dict defaults should validate after model_rebuild."""
+    schema = {
+        "title": "Tree",
+        "type": "object",
+        "properties": {
+            "root": {
+                "$ref": "#/$defs/Node",
+                "default": {"val": 1, "child": {"val": 2}},
+            }
+        },
+        "$defs": {
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "val": {"type": "integer"},
+                    "child": {"$ref": "#/$defs/Node"},
+                },
+            }
+        },
+    }
+
+    Tree = PydanticModelBuilder().create_pydantic_model(schema)
+    Node = Tree.model_fields["root"].annotation
+
+    tree = Tree()
+    assert isinstance(tree.root, Node)
+    assert isinstance(tree.root.child, Node)
+    assert tree.root.val == 1
+    assert tree.root.child.val == 2
