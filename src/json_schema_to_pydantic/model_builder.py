@@ -1,4 +1,4 @@
-from typing import Annotated, Any, Dict, List, Optional, Set, Type, TypeVar
+from typing import Annotated, Any, Dict, ForwardRef, List, Optional, Set, Type, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, create_model
 
@@ -103,6 +103,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
             recursive_field_builder=self._get_field_type,
             field_info_builder=self._build_field_info,
             name_sanitizer=self._sanitize_field_name,
+            model_registrar=self._register_model_for_rebuild,
         )
         self.base_model_type = base_model_type
         validated_predefined_models = self._validate_predefined_models(
@@ -123,6 +124,35 @@ class PydanticModelBuilder(IModelBuilder[T]):
         self._building_models: Set[str] = set()
         self._resolved_ref_types: Dict[str, Any] = dict()
         self._models_to_rebuild: Set[Type[BaseModel]] = set()
+        self._forward_ref_names: Dict[str, str] = {}
+        self._forward_ref_counter: int = 0
+
+    def _get_forward_ref(self, ref: str) -> ForwardRef:
+        """Return a safe, generated ForwardRef placeholder for an in-progress $ref."""
+        placeholder = self._forward_ref_names.get(ref)
+        if placeholder is None:
+            placeholder = f"_Ref{self._forward_ref_counter}"
+            self._forward_ref_counter += 1
+            self._forward_ref_names[ref] = placeholder
+        return ForwardRef(placeholder)
+
+    def _register_model_for_rebuild(self, model: Type[BaseModel]) -> None:
+        """Track a generated model for forward-ref resolution once recursion unwinds."""
+        if not model.__pydantic_complete__:
+            self._models_to_rebuild.add(model)
+
+    def _rebuild_pending_models(self) -> None:
+        """Rebuild all pending models using generated forward-ref placeholders."""
+        if self._building_models or not self._models_to_rebuild:
+            return
+
+        namespace: Dict[str, Any] = {
+            placeholder: self._model_cache.get(ref, Any)
+            for ref, placeholder in self._forward_ref_names.items()
+        }
+        for model in self._models_to_rebuild:
+            model.model_rebuild(_types_namespace=namespace)
+        self._models_to_rebuild.clear()
 
     @staticmethod
     def _validate_ref_key(ref: Any, mapping_name: str) -> str:
@@ -258,29 +288,45 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
         # Handle combiners
         if "allOf" in schema:
-            return self.combiner_handler.handle_all_of(
+            result = self.combiner_handler.handle_all_of(
                 schema["allOf"],
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
                 populate_by_name,
             )
+            if original_ref:
+                if isinstance(result, type) and issubclass(result, BaseModel):
+                    self._model_cache[original_ref] = result
+                self._building_models.discard(original_ref)
+            self._rebuild_pending_models()
+            return result
         if "anyOf" in schema:
-            return self.combiner_handler.handle_any_of(
+            result = self.combiner_handler.handle_any_of(
                 schema["anyOf"],
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
                 populate_by_name,
             )
+            if original_ref:
+                self._building_models.discard(original_ref)
+            self._rebuild_pending_models()
+            return result
         if "oneOf" in schema:
-            return self.combiner_handler.handle_one_of(
+            result = self.combiner_handler.handle_one_of(
                 schema["oneOf"],
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
                 populate_by_name
             )
+            if original_ref:
+                if isinstance(result, type) and issubclass(result, BaseModel):
+                    self._model_cache[original_ref] = result
+                self._building_models.discard(original_ref)
+            self._rebuild_pending_models()
+            return result
 
         # Handle top-level arrays
         if schema.get("type") == "array":
@@ -374,16 +420,11 @@ class PydanticModelBuilder(IModelBuilder[T]):
             self._building_models.discard(original_ref)
             # Mark model for rebuild after all models are created
             self._models_to_rebuild.add(model)
+        elif not model.__pydantic_complete__:
+            self._models_to_rebuild.add(model)
 
         # If this is the top-level call (no models being built), rebuild all models
-        if not self._building_models and self._models_to_rebuild:
-            # Build namespace with all models
-            namespace = {m.__name__: m for m in self._models_to_rebuild}
-            # Rebuild all models to resolve forward references
-            for m in self._models_to_rebuild:
-                m.model_rebuild(_types_namespace=namespace)
-            # Clear the rebuild set
-            self._models_to_rebuild.clear()
+        self._rebuild_pending_models()
 
         return model
 
@@ -473,15 +514,14 @@ class PydanticModelBuilder(IModelBuilder[T]):
         # Cache the model if it was referenced
         if original_ref:
             self._model_cache[original_ref] = model
+            self._building_models.discard(original_ref)
             # Mark model for rebuild if needed
+            self._models_to_rebuild.add(model)
+        elif not model.__pydantic_complete__:
             self._models_to_rebuild.add(model)
 
         # Rebuild models if this is the top-level call
-        if not self._building_models and self._models_to_rebuild:
-            namespace = {m.__name__: m for m in self._models_to_rebuild}
-            for m in self._models_to_rebuild:
-                m.model_rebuild(_types_namespace=namespace)
-            self._models_to_rebuild.clear()
+        self._rebuild_pending_models()
 
         return model
 
@@ -552,13 +592,12 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
         if original_ref:
             self._model_cache[original_ref] = model
+            self._building_models.discard(original_ref)
+            self._models_to_rebuild.add(model)
+        elif not model.__pydantic_complete__:
             self._models_to_rebuild.add(model)
 
-        if not self._building_models and self._models_to_rebuild:
-            ns = {m.__name__: m for m in self._models_to_rebuild}
-            for m in self._models_to_rebuild:
-                m.model_rebuild(_types_namespace=ns)
-            self._models_to_rebuild.clear()
+        self._rebuild_pending_models()
 
         return model
 
@@ -583,11 +622,9 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 # Return cached model if available
                 if original_ref in self._model_cache:
                     return self._model_cache[original_ref]
-                # Otherwise, return a forward reference (string)
-                # Extract model name from ref
-                ref_parts = original_ref.split("/")
-                model_name = ref_parts[-1] if ref_parts else "DynamicModel"
-                return model_name
+                # Return a generated ForwardRef placeholder so schema names
+                # are never evaluated as Python expressions by Pydantic.
+                return self._get_forward_ref(original_ref)
 
             # Check if we've already built this model or resolved this ref
             if original_ref in self._model_cache:
@@ -615,7 +652,10 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
             # Cache non-model types too (combiners, arrays, enums, primitives),
             # otherwise later refs to the same definition resolve to a forward ref
+            if isinstance(field_type, type) and issubclass(field_type, BaseModel):
+                self._model_cache[original_ref] = field_type
             self._resolved_ref_types[original_ref] = field_type
+            self._rebuild_pending_models()
             return field_type
 
         return self._resolve_field_schema_type(
