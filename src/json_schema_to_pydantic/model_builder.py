@@ -134,10 +134,11 @@ class PydanticModelBuilder(IModelBuilder[T]):
         self._node_count: int = 0
 
         # Instantiate resolvers and builders directly
-        self.reference_resolver = ReferenceResolver()
+        self.reference_resolver = ReferenceResolver(max_depth=self.max_depth)
         self.type_resolver = TypeResolver(
             reference_resolver=self.reference_resolver,
             max_depth=self.max_depth,
+            max_nodes=self.max_nodes,
         )
         self.constraint_builder = ConstraintBuilder()
         # Pass resolvers and method references as callbacks to CombinerHandler
@@ -219,7 +220,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
     @contextmanager
     def _enter_schema_node(self):
         """Track schema recursion depth and total node expansions."""
-        if self._current_depth == 0:
+        if self._current_depth == 0 and self._build_depth == 0:
             self._node_count = 0
         self._charge_node()
         if self._current_depth >= self.max_depth:
@@ -351,15 +352,31 @@ class PydanticModelBuilder(IModelBuilder[T]):
         if not model.__pydantic_complete__:
             self._models_to_rebuild.add(model)
 
+    @classmethod
+    def _contains_forward_ref(cls, tp: Any, name: str) -> bool:
+        """Return True if type annotation tp contains ForwardRef(name)."""
+        if isinstance(tp, ForwardRef):
+            return tp.__forward_arg__ == name
+        for arg in get_args(tp):
+            if cls._contains_forward_ref(arg, name):
+                return True
+        return False
+
     def _rebuild_pending_models(self) -> None:
         """Rebuild all pending models using generated forward-ref placeholders."""
         if self._building_models or not self._models_to_rebuild:
             return
 
-        namespace: Dict[str, Any] = {
-            placeholder: self._model_cache.get(ref, Any)
-            for ref, placeholder in self._forward_ref_names.items()
-        }
+        namespace: Dict[str, Any] = {}
+        for ref, placeholder in self._forward_ref_names.items():
+            if ref in self._model_cache:
+                namespace[placeholder] = self._model_cache[ref]
+            elif ref in self._resolved_ref_types and not self._contains_forward_ref(
+                self._resolved_ref_types[ref], placeholder
+            ):
+                namespace[placeholder] = self._resolved_ref_types[ref]
+            else:
+                namespace[placeholder] = Any
         for model in self._models_to_rebuild:
             model.model_rebuild(_types_namespace=namespace)
         self._models_to_rebuild.clear()
@@ -958,6 +975,11 @@ class PydanticModelBuilder(IModelBuilder[T]):
         # and depth/node limits apply instead of bypassing into TypeResolver.
         schema_type = field_schema.get("type")
         if isinstance(schema_type, list):
+            deduped_types = []
+            for t in schema_type:
+                if t not in deduped_types:
+                    deduped_types.append(t)
+            schema_type = deduped_types
             if "null" in schema_type:
                 other_types = [t for t in schema_type if t != "null"]
                 if len(other_types) == 0:
@@ -1007,6 +1029,18 @@ class PydanticModelBuilder(IModelBuilder[T]):
                     for t in schema_type
                 ]
                 return Union[tuple(resolved_types)]
+
+        # Infer object/array type when omitted so inferred schemas do not bypass
+        # caching, cycle detection, predefined models/refs, and depth/node limits.
+        if (
+            schema_type is None
+            and "enum" not in field_schema
+            and "const" not in field_schema
+        ):
+            if "properties" in field_schema:
+                schema_type = "object"
+            elif "items" in field_schema:
+                schema_type = "array"
 
         # Handle arrays by recursively processing items
         if schema_type == "array":

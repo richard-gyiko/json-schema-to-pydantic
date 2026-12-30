@@ -12,7 +12,7 @@ from json_schema_to_pydantic import (
     SchemaError,
     create_model,
 )
-from json_schema_to_pydantic.resolvers import TypeResolver
+from json_schema_to_pydantic.resolvers import ReferenceResolver, TypeResolver
 
 
 # ---------------------------------------------------------------------------
@@ -569,3 +569,237 @@ def test_invalid_depth_or_node_limits_raise_value_error():
         PydanticModelBuilder(max_nodes=-1)
     with pytest.raises(ValueError, match="max_nodes"):
         PydanticModelBuilder(max_nodes=False)
+
+
+# ---------------------------------------------------------------------------
+# 5. Review regressions: inferred arrays/objects, cached chained aliases,
+#    recursive nullable objects, predefined_refs alias caching, iterative refs
+# ---------------------------------------------------------------------------
+
+
+def test_inferred_array_preserves_predefined_models_and_refs():
+    """Inferred array ({'items': {'$ref': ...}} without 'type': 'array') must preserve predefined mappings."""
+    tag_type = TypeAliasType("Tag", str)
+    schema = {
+        "type": "object",
+        "properties": {
+            "users": {"items": {"$ref": "#/$defs/User"}},
+            "tags": {"items": {"$ref": "#/$defs/Tag"}},
+            "nested": {
+                "properties": {
+                    "owner": {"$ref": "#/$defs/User"},
+                }
+            },
+        },
+        "$defs": {
+            "User": {
+                "type": "object",
+                "properties": {"username": {"type": "string"}},
+            },
+            "Tag": {"type": "string"},
+        },
+    }
+
+    model = create_model(
+        schema,
+        predefined_models={"#/$defs/User": PredefinedUser},
+        predefined_refs={"#/$defs/Tag": tag_type},
+    )
+    instance = model(
+        users=[{"username": "alice"}],
+        tags=["x", "y"],
+        nested={"owner": {"username": "bob"}},
+    )
+    assert type(instance.users[0]) is PredefinedUser
+    assert instance.tags == ["x", "y"]
+    assert type(instance.nested.owner) is PredefinedUser
+
+
+def test_inferred_array_and_duplicate_type_list_dag_completes_quickly():
+    """A 30-level ['array', 'array'] $ref DAG via inferred array and standalone TypeResolver must be bounded."""
+    depth = 30
+    defs = {"L0": {"type": "string"}}
+    for i in range(1, depth + 1):
+        defs[f"L{i}"] = {
+            "type": ["array", "array"],
+            "items": {"$ref": f"#/$defs/L{i - 1}"},
+        }
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "inferred": {"items": {"$ref": f"#/$defs/L{depth}"}},
+        },
+        "$defs": defs,
+    }
+
+    start = time.monotonic()
+    model = create_model(schema)
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0, f"inferred ['array', 'array'] DAG took too long: {elapsed:.3f}s"
+    assert model(inferred=[]).inferred == []
+
+    # Standalone TypeResolver must also deduplicate ['array', 'array'] and complete quickly
+    resolver = TypeResolver()
+    start = time.monotonic()
+    resolved = resolver.resolve_type({"$ref": f"#/$defs/L{depth}"}, schema)
+    elapsed = time.monotonic() - start
+    assert elapsed < 1.0, f"standalone TypeResolver DAG took too long: {elapsed:.3f}s"
+    assert resolved is not None
+
+
+def test_standalone_type_resolver_max_nodes_enforced():
+    """Standalone TypeResolver enforces max_nodes against exponential type-list fanout."""
+    depth = 15
+    defs = {"L0": {"type": "string"}}
+    for i in range(1, depth + 1):
+        defs[f"L{i}"] = {
+            "type": ["array", "string"],
+            "items": {"$ref": f"#/$defs/L{i - 1}"},
+        }
+    root_schema = {"$defs": defs}
+    resolver = TypeResolver(max_nodes=10)
+    with pytest.raises(SchemaError, match="maximum allowed node expansions"):
+        resolver.resolve_type({"$ref": f"#/$defs/L{depth}"}, root_schema)
+
+
+def test_cached_chained_ref_alias_in_all_of():
+    """A cached chained $ref alias (Alias -> Target) must preserve Target properties in allOf."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "first": {"$ref": "#/$defs/Alias"},
+            "combined": {
+                "allOf": [
+                    {"$ref": "#/$defs/Alias"},
+                    {
+                        "type": "object",
+                        "properties": {"extra": {"type": "integer"}},
+                        "required": ["extra"],
+                    },
+                ]
+            },
+        },
+        "$defs": {
+            "Target": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+            "Alias": {"$ref": "#/$defs/Target"},
+        },
+    }
+
+    model = create_model(schema)
+    instance = model(first={"name": "a"}, combined={"name": "b", "extra": 42})
+    assert instance.first.name == "a"
+    assert instance.combined.name == "b"
+    assert instance.combined.extra == 42
+
+
+def test_cached_chained_ref_alias_in_discriminated_one_of():
+    """A cached chained $ref alias (Alias -> Target) must still work in discriminated oneOf."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "first_a": {"$ref": "#/$defs/AliasA"},
+            "choice": {
+                "oneOf": [
+                    {"$ref": "#/$defs/AliasA"},
+                    {"$ref": "#/$defs/AliasB"},
+                ]
+            },
+        },
+        "$defs": {
+            "TargetA": {
+                "type": "object",
+                "properties": {
+                    "type": {"const": "a"},
+                    "val": {"type": "string"},
+                },
+                "required": ["type", "val"],
+            },
+            "TargetB": {
+                "type": "object",
+                "properties": {
+                    "type": {"const": "b"},
+                    "num": {"type": "integer"},
+                },
+                "required": ["type", "num"],
+            },
+            "AliasA": {"$ref": "#/$defs/TargetA"},
+            "AliasB": {"$ref": "#/$defs/TargetB"},
+        },
+    }
+
+    model = create_model(schema)
+    inst_a = model(
+        first_a={"type": "a", "val": "hello"},
+        choice={"type": "a", "val": "world"},
+    )
+    assert inst_a.choice.root.type == "a"
+    assert inst_a.choice.root.val == "world"
+
+    inst_b = model(
+        first_a={"type": "a", "val": "hello"},
+        choice={"type": "b", "num": 7},
+    )
+    assert inst_b.choice.root.type == "b"
+    assert inst_b.choice.root.num == 7
+
+
+def test_recursive_nullable_object_rebuilds_with_typed_self_reference():
+    """Recursive type: ['object', 'null'] must rebuild to Optional[Node], not Any."""
+    schema = {
+        "type": "object",
+        "properties": {
+            "head": {"$ref": "#/$defs/NullableNode"},
+        },
+        "$defs": {
+            "NullableNode": {
+                "type": ["object", "null"],
+                "properties": {
+                    "value": {"type": "string"},
+                    "next": {"$ref": "#/$defs/NullableNode"},
+                },
+                "required": ["value"],
+            }
+        },
+    }
+
+    model = create_model(schema)
+    assert model.__pydantic_complete__
+    instance = model(head={"value": "a", "next": {"value": "b", "next": None}})
+    assert instance.head.value == "a"
+    assert instance.head.next.value == "b"
+    assert instance.head.next.next is None
+
+
+def test_predefined_ref_top_level_alias_reuses_root_model_cache():
+    """Top-level predefined_refs alias must reuse _predefined_ref_root_models keyed by terminal_ref."""
+    score_type = TypeAliasType("Score", int)
+    builder = PydanticModelBuilder(predefined_refs={"#/$defs/Score": score_type})
+    defs = {
+        "ScoreAlias": {"$ref": "#/$defs/Score"},
+    }
+
+    m1 = builder.create_pydantic_model({"$ref": "#/$defs/Score"})
+    m2 = builder.create_pydantic_model({"$ref": "#/$defs/ScoreAlias", "$defs": defs})
+    assert m1 is m2
+    assert m2(root=5).root == 5
+    # _model_cache must remain clean (only predefined_models) after build scope exits
+    assert "#/$defs/ScoreAlias" not in builder._model_cache
+    assert "#/$defs/Score" not in builder._model_cache
+
+
+def test_reference_resolver_long_non_circular_chain_raises_schema_error():
+    """ReferenceResolver.resolve_ref must be iterative and raise SchemaError on >1000-hop chains."""
+    chain_len = 1200
+    defs = {"N0": {"type": "string"}}
+    for i in range(1, chain_len + 1):
+        defs[f"N{i}"] = {"$ref": f"#/$defs/N{i - 1}"}
+    root_schema = {"$defs": defs}
+
+    resolver = ReferenceResolver(max_depth=100)
+    with pytest.raises(SchemaError, match="maximum allowed recursion depth"):
+        resolver.resolve_ref(f"#/$defs/N{chain_len}", {}, root_schema)

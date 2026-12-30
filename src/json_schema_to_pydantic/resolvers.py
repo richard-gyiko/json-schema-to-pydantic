@@ -15,9 +15,11 @@ class TypeResolver(ITypeResolver):
         self,
         reference_resolver: Optional[IReferenceResolver] = None,
         max_depth: int = 100,
+        max_nodes: int = 10_000,
     ):
         self.reference_resolver = reference_resolver
         self.max_depth = max_depth
+        self.max_nodes = max_nodes
 
     def resolve_type(
         self,
@@ -28,10 +30,19 @@ class TypeResolver(ITypeResolver):
         populate_by_name: bool = False,
         _depth: int = 0,
         _active_refs: Optional[Set[str]] = None,
+        _node_budget: Optional[List[int]] = None,
     ) -> Any:
         """Get the Pydantic field type for a JSON schema field."""
         if not isinstance(schema, dict):
             raise TypeError(f"Invalid schema: expected dict, got {type(schema)}")
+
+        if _node_budget is None:
+            _node_budget = [0]
+        _node_budget[0] += 1
+        if _node_budget[0] > self.max_nodes:
+            raise SchemaError(
+                f"Schema exceeds maximum allowed node expansions ({self.max_nodes})"
+            )
 
         if _depth >= self.max_depth:
             raise SchemaError(
@@ -47,7 +58,7 @@ class TypeResolver(ITypeResolver):
             if ref in _active_refs:
                 raise ReferenceError(f"Circular reference detected: {ref}")
             _active_refs = _active_refs | {ref}
-            resolver = self.reference_resolver or ReferenceResolver()
+            resolver = self.reference_resolver or ReferenceResolver(max_depth=self.max_depth)
             schema = resolver.resolve_ref(ref, schema, root_schema)
 
         if "const" in schema:
@@ -60,7 +71,12 @@ class TypeResolver(ITypeResolver):
 
         # Handle array of types (e.g. ["string", "null"])
         if isinstance(schema.get("type"), list):
-            types = schema["type"]
+            types = []
+            for t in schema["type"]:
+                if t not in types:
+                    types.append(t)
+            if len(types) == 0:
+                raise TypeError("Type list cannot be empty")
             if "null" in types:
                 other_types = [t for t in types if t != "null"]
                 if len(other_types) == 0:
@@ -76,6 +92,7 @@ class TypeResolver(ITypeResolver):
                             populate_by_name=populate_by_name,
                             _depth=_depth + 1,
                             _active_refs=_active_refs,
+                            _node_budget=_node_budget,
                         )
                     ]
                 else:
@@ -89,6 +106,7 @@ class TypeResolver(ITypeResolver):
                             populate_by_name=populate_by_name,
                             _depth=_depth + 1,
                             _active_refs=_active_refs,
+                            _node_budget=_node_budget,
                         )
                         for t in other_types
                     ]
@@ -105,6 +123,7 @@ class TypeResolver(ITypeResolver):
                         populate_by_name=populate_by_name,
                         _depth=_depth + 1,
                         _active_refs=_active_refs,
+                        _node_budget=_node_budget,
                     )
                 else:
                     # Multiple types without null: Union[type1, type2, ...]
@@ -117,6 +136,7 @@ class TypeResolver(ITypeResolver):
                             populate_by_name=populate_by_name,
                             _depth=_depth + 1,
                             _active_refs=_active_refs,
+                            _node_budget=_node_budget,
                         )
                         for t in types
                     ]
@@ -155,7 +175,7 @@ class TypeResolver(ITypeResolver):
                 if item_ref in next_active_refs:
                     raise ReferenceError(f"Circular reference detected: {item_ref}")
                 next_active_refs = next_active_refs | {item_ref}
-                resolver = self.reference_resolver or ReferenceResolver()
+                resolver = self.reference_resolver or ReferenceResolver(max_depth=self.max_depth)
                 items_schema = resolver.resolve_ref(
                     item_ref, items_schema, root_schema
                 )
@@ -168,6 +188,7 @@ class TypeResolver(ITypeResolver):
                 populate_by_name=populate_by_name,
                 _depth=_depth + 1,
                 _active_refs=next_active_refs,
+                _node_budget=_node_budget,
             )
             if schema.get("uniqueItems", False):
                 return Set[item_type]
@@ -203,8 +224,8 @@ class TypeResolver(ITypeResolver):
 class ReferenceResolver(IReferenceResolver):
     """Resolves JSON Schema references"""
 
-    def __init__(self):
-        self._processing_refs: Set[str] = set()
+    def __init__(self, max_depth: int = 100):
+        self.max_depth = max_depth
 
     def resolve_pointer(self, ref: str, root_schema: dict) -> Any:
         """Resolve a single local JSON Pointer without following chained $ref targets."""
@@ -229,21 +250,29 @@ class ReferenceResolver(IReferenceResolver):
         return current
 
     def resolve_ref(self, ref: str, schema: dict, root_schema: dict) -> Any:
-        """Resolve a JSON Schema $ref."""
-        if not isinstance(ref, str) or not ref.startswith("#"):
-            raise ReferenceError("Only local references (#/...) are supported")
+        """Resolve a JSON Schema $ref iteratively, following chained $refs."""
+        visited: Set[str] = set()
+        current_ref = ref
+        depth = 0
 
-        if ref in self._processing_refs:
-            raise ReferenceError(f"Circular reference detected: {ref}")
+        while True:
+            if not isinstance(current_ref, str) or not current_ref.startswith("#"):
+                raise ReferenceError("Only local references (#/...) are supported")
 
-        self._processing_refs.add(ref)
-        try:
-            current = self.resolve_pointer(ref, root_schema)
+            if current_ref in visited:
+                raise ReferenceError(f"Circular reference detected: {current_ref}")
 
-            # If we find another reference, resolve it
+            if depth >= self.max_depth:
+                raise SchemaError(
+                    f"Schema exceeds maximum allowed recursion depth ({self.max_depth})"
+                )
+
+            visited.add(current_ref)
+            depth += 1
+
+            current = self.resolve_pointer(current_ref, root_schema)
             if isinstance(current, dict) and "$ref" in current:
-                current = self.resolve_ref(current["$ref"], current, root_schema)
+                current_ref = current["$ref"]
+                continue
 
             return current
-        finally:
-            self._processing_refs.remove(ref)

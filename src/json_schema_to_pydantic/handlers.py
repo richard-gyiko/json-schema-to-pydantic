@@ -1,5 +1,5 @@
 from contextlib import nullcontext
-from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Type, Union
+from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Optional, Type, Union
 
 from pydantic import (
     BaseModel,
@@ -32,7 +32,7 @@ class CombinerHandler(ICombinerHandler):
         name_sanitizer: Callable,
         model_registrar: Optional[Callable[[Type[BaseModel]], None]] = None,
         ref_resolver_callback: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
-        ref_building_context: Optional[Callable[[str], Any]] = None,
+        ref_building_context: Optional[Callable[[Iterable[str]], Any]] = None,
         model_cacher: Optional[Callable[[str, Type[BaseModel]], None]] = None,
         node_budget_hook: Optional[Callable[[], None]] = None,
     ):
@@ -99,8 +99,8 @@ class CombinerHandler(ICombinerHandler):
                     if res.schema is not None:
                         schema = res.schema
                     else:
-                        schema = self.reference_resolver.resolve_pointer(
-                            res.terminal_ref, root_schema
+                        schema = self.reference_resolver.resolve_ref(
+                            res.terminal_ref, schema, root_schema
                         )
                 else:
                     schema = self.reference_resolver.resolve_ref(
@@ -262,8 +262,8 @@ class CombinerHandler(ICombinerHandler):
                     if res.schema is not None:
                         resolved = res.schema
                     else:
-                        resolved = self.reference_resolver.resolve_pointer(
-                            res.terminal_ref, root_schema
+                        resolved = self.reference_resolver.resolve_ref(
+                            res.terminal_ref, schema, root_schema
                         )
                 else:
                     resolved = self.reference_resolver.resolve_ref(
@@ -311,8 +311,8 @@ class CombinerHandler(ICombinerHandler):
                         and isinstance(res.value, type)
                         and issubclass(res.value, BaseModel)
                     ):
-                        resolved = self.reference_resolver.resolve_pointer(
-                            res.terminal_ref, root_schema
+                        resolved = self.reference_resolver.resolve_ref(
+                            res.terminal_ref, variant_schema, root_schema
                         )
                         type_const = resolved.get("properties", {}).get("type", {}).get("const")
                         variant_models[type_const] = res.value
@@ -320,8 +320,8 @@ class CombinerHandler(ICombinerHandler):
                     variant_schema = (
                         res.schema
                         if res.schema is not None
-                        else self.reference_resolver.resolve_pointer(
-                            res.terminal_ref, root_schema
+                        else self.reference_resolver.resolve_ref(
+                            res.terminal_ref, variant_schema, root_schema
                         )
                     )
                 else:
