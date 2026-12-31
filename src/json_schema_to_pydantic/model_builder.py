@@ -665,6 +665,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
                         allow_undefined_array_items,
                         allow_undefined_type,
                         populate_by_name,
+                        apply_constraints=False,
                     )
                     model_field_name, alias = self._sanitize_field_name(
                         field_name, set(properties)
@@ -844,13 +845,15 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
         description = schema.get("description")
 
-        # Resolve the scalar type using existing logic
-        scalar_type = self.type_resolver.resolve_type(
-            schema, root_schema, allow_undefined_array_items, allow_undefined_type
+        # Resolve the scalar type and apply constraints (including format validators)
+        root_type = self._resolve_field_schema_type(
+            schema,
+            root_schema,
+            allow_undefined_array_items,
+            allow_undefined_type,
+            populate_by_name=False,
+            apply_constraints=True,
         )
-
-        # Build constraints
-        constraints = self.constraint_builder.build_constraints(schema)
 
         # Extract model-level json_schema_extra
         model_extra = {
@@ -867,15 +870,9 @@ class PydanticModelBuilder(IModelBuilder[T]):
         if model_extra:
             namespace["model_config"] = ConfigDict(json_schema_extra=model_extra)
 
-        # Apply constraints using Annotated if needed
-        if isinstance(constraints, dict) and constraints:
-            root_type = Annotated[scalar_type, Field(**constraints)]
-        else:
-            root_type = scalar_type
-
         namespace["__annotations__"] = {"root": root_type}
 
-        model = type(title, (RootModel[scalar_type],), namespace)
+        model = type(title, (RootModel[root_type],), namespace)
 
         if original_ref:
             self._model_cache[original_ref] = model
@@ -895,6 +892,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
         allow_undefined_array_items: bool = False,
         allow_undefined_type: bool = False,
         populate_by_name: bool = False,
+        apply_constraints: bool = True,
     ) -> Any:
         """Resolves the Python type for a field schema."""
         with self._enter_schema_node():
@@ -915,6 +913,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
                         allow_undefined_type,
                         populate_by_name,
                         original_ref,
+                        apply_constraints=True,
                     )
 
                 # Cache non-model types too (combiners, arrays, enums, primitives),
@@ -932,6 +931,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 allow_undefined_array_items,
                 allow_undefined_type,
                 populate_by_name,
+                apply_constraints=apply_constraints,
             )
 
     def _resolve_field_schema_type(
@@ -942,6 +942,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
         allow_undefined_type: bool,
         populate_by_name: bool,
         original_ref: Optional[str] = None,
+        apply_constraints: bool = True,
     ) -> Any:
         """Resolves the Python type for an already dereferenced field schema."""
         # Handle combiners
@@ -970,6 +971,16 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 populate_by_name,
             )
 
+        # Check const/enum before decomposing list types so nullable list types
+        # do not accept None unless const is None or None is in enum.
+        if "const" in field_schema or "enum" in field_schema:
+            return self.type_resolver.resolve_type(
+                schema=field_schema,
+                root_schema=root_schema,
+                allow_undefined_array_items=allow_undefined_array_items,
+                allow_undefined_type=allow_undefined_type,
+            )
+
         # Handle list-typed unions (e.g. ["array", "null"], ["object", "null"])
         # through _get_field_type so caching, cycle detection, predefined models/refs,
         # and depth/node limits apply instead of bypassing into TypeResolver.
@@ -984,26 +995,27 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 other_types = [t for t in schema_type if t != "null"]
                 if len(other_types) == 0:
                     return type(None)
-                if len(other_types) == 1:
-                    return Optional[
+                resolved_types = []
+                for t in other_types:
+                    branch_schema = {**field_schema, "type": t}
+                    if (
+                        t == "object"
+                        and original_ref
+                        and "title" not in branch_schema
+                    ):
+                        branch_schema["title"] = self._get_ref_title(original_ref)
+                    resolved_types.append(
                         self._get_field_type(
-                            {**field_schema, "type": other_types[0]},
+                            branch_schema,
                             root_schema,
                             allow_undefined_array_items,
                             allow_undefined_type,
                             populate_by_name,
+                            apply_constraints=apply_constraints,
                         )
-                    ]
-                resolved_types = [
-                    self._get_field_type(
-                        {**field_schema, "type": t},
-                        root_schema,
-                        allow_undefined_array_items,
-                        allow_undefined_type,
-                        populate_by_name,
                     )
-                    for t in other_types
-                ]
+                if len(resolved_types) == 1:
+                    return Optional[resolved_types[0]]
                 return Optional[Union[tuple(resolved_types)]]
             else:
                 if len(schema_type) == 0:
@@ -1011,23 +1023,40 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
                     raise JsonSchemaTypeError("Type list cannot be empty")
                 if len(schema_type) == 1:
+                    branch_schema = {**field_schema, "type": schema_type[0]}
+                    if (
+                        schema_type[0] == "object"
+                        and original_ref
+                        and "title" not in branch_schema
+                    ):
+                        branch_schema["title"] = self._get_ref_title(original_ref)
                     return self._get_field_type(
-                        {**field_schema, "type": schema_type[0]},
+                        branch_schema,
                         root_schema,
                         allow_undefined_array_items,
                         allow_undefined_type,
                         populate_by_name,
+                        apply_constraints=apply_constraints,
                     )
-                resolved_types = [
-                    self._get_field_type(
-                        {**field_schema, "type": t},
-                        root_schema,
-                        allow_undefined_array_items,
-                        allow_undefined_type,
-                        populate_by_name,
+                resolved_types = []
+                for t in schema_type:
+                    branch_schema = {**field_schema, "type": t}
+                    if (
+                        t == "object"
+                        and original_ref
+                        and "title" not in branch_schema
+                    ):
+                        branch_schema["title"] = self._get_ref_title(original_ref)
+                    resolved_types.append(
+                        self._get_field_type(
+                            branch_schema,
+                            root_schema,
+                            allow_undefined_array_items,
+                            allow_undefined_type,
+                            populate_by_name,
+                            apply_constraints=apply_constraints,
+                        )
                     )
-                    for t in schema_type
-                ]
                 return Union[tuple(resolved_types)]
 
         # Infer object/array type when omitted so inferred schemas do not bypass
@@ -1047,25 +1076,34 @@ class PydanticModelBuilder(IModelBuilder[T]):
             items_schema = field_schema.get("items")
             if not items_schema:
                 if allow_undefined_array_items:
-                    return List[Any]
+                    array_type: Any = List[Any]
                 else:
                     from .exceptions import TypeError
 
                     raise TypeError("Array type must specify 'items' schema")
+            else:
+                # Recursively process the items schema through the model builder
+                # This ensures that object types get proper models created and
+                # item-level constraints are enforced.
+                item_type = self._get_field_type(
+                    items_schema,
+                    root_schema,
+                    allow_undefined_array_items,
+                    allow_undefined_type,
+                    populate_by_name,
+                    apply_constraints=True,
+                )
 
-            # Recursively process the items schema through the model builder
-            # This ensures that object types get proper models created
-            item_type = self._get_field_type(
-                items_schema,
-                root_schema,
-                allow_undefined_array_items,
-                allow_undefined_type,
-                populate_by_name,
+                if field_schema.get("uniqueItems", False):
+                    array_type = Set[item_type]
+                else:
+                    array_type = List[item_type]
+
+            return self.constraint_builder.apply_constraints(
+                array_type,
+                field_schema,
+                include_field_constraints=apply_constraints,
             )
-
-            if field_schema.get("uniqueItems", False):
-                return Set[item_type]
-            return List[item_type]
 
         # Handle nested objects by recursively creating models
         if schema_type == "object" and "properties" in field_schema:
@@ -1089,11 +1127,16 @@ class PydanticModelBuilder(IModelBuilder[T]):
 
             return model
 
-        return self.type_resolver.resolve_type(
+        resolved_type = self.type_resolver.resolve_type(
             schema=field_schema,
             root_schema=root_schema,
             allow_undefined_array_items=allow_undefined_array_items,
             allow_undefined_type=allow_undefined_type,
+        )
+        return self.constraint_builder.apply_constraints(
+            resolved_type,
+            field_schema,
+            include_field_constraints=apply_constraints,
         )
 
     def _build_field_info(

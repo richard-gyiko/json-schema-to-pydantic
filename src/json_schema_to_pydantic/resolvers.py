@@ -66,6 +66,11 @@ class TypeResolver(ITypeResolver):
                 return type(None)
             return Literal[schema["const"]]
 
+        if "enum" in schema:
+            if not schema["enum"]:
+                raise TypeError("Enum must have at least one value")
+            return Literal[tuple(schema["enum"])]
+
         if schema.get("type") == "null":
             return type(None)
 
@@ -141,11 +146,6 @@ class TypeResolver(ITypeResolver):
                         for t in types
                     ]
                     return Union[tuple(resolved_types)]
-
-        if "enum" in schema:
-            if not schema["enum"]:
-                raise TypeError("Enum must have at least one value")
-            return Literal[tuple(schema["enum"])]
 
         # Infer type if not explicitly specified
         schema_type = schema.get("type")
