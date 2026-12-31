@@ -30,6 +30,8 @@ def create_model(
     populate_by_name: bool = False,
     predefined_models: Optional[Dict[str, Type[BaseModel]]] = None,
     predefined_refs: Optional[Dict[str, Any]] = None,
+    max_depth: int = 100,
+    max_nodes: int = 10_000,
 ) -> Type[T]:
     """
     Create a Pydantic model from a JSON Schema.
@@ -49,6 +51,8 @@ def create_model(
             (e.g. "#/definitions/SomeType") to valid type annotations such as
             list[str], dict[str, int], or TypeAliasType values. Matching refs
             are reused as field types instead of generating new model classes.
+        max_depth: Maximum allowed schema recursion depth before raising SchemaError.
+        max_nodes: Maximum allowed schema node expansions before raising SchemaError.
 
     Returns:
         A Pydantic model class
@@ -63,6 +67,8 @@ def create_model(
         base_model_type=base_model_type,
         predefined_models=predefined_models,
         predefined_refs=predefined_refs,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
     )
     return builder.create_pydantic_model(
         schema,

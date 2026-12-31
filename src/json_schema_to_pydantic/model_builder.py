@@ -1,15 +1,45 @@
 from contextlib import contextmanager
-from typing import Annotated, Any, Dict, ForwardRef, Iterator, List, Optional, Set, Type, TypeVar
+from dataclasses import dataclass, field
+from typing import (
+    Annotated,
+    Any,
+    Dict,
+    ForwardRef,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Set,
+    Type,
+    TypeVar,
+    Union,
+    get_args,
+)
 
 from pydantic import BaseModel, ConfigDict, Field, RootModel, TypeAdapter, create_model
 
 from . import SchemaError
 from .builders import ConstraintBuilder
+from .exceptions import ReferenceError
 from .handlers import CombinerHandler
 from .interfaces import IModelBuilder
 from .resolvers import ReferenceResolver, TypeResolver
 
 T = TypeVar("T", bound=BaseModel)
+
+
+@dataclass
+class _RefResolution:
+    """Outcome of hop-by-hop $ref chain resolution."""
+
+    hit: bool
+    terminal_ref: str
+    ref_chain: List[str] = field(default_factory=list)
+    value: Any = None
+    schema: Optional[Dict[str, Any]] = None
+    is_predefined_ref: bool = False
+    is_predefined: bool = False
+    is_building: bool = False
 
 
 class PydanticModelBuilder(IModelBuilder[T]):
@@ -91,11 +121,26 @@ class PydanticModelBuilder(IModelBuilder[T]):
         base_model_type: Type[T] = BaseModel,
         predefined_models: Optional[Dict[str, Type[BaseModel]]] = None,
         predefined_refs: Optional[Dict[str, Any]] = None,
+        max_depth: int = 100,
+        max_nodes: int = 10_000,
     ):
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+            raise ValueError("max_depth must be a positive integer")
+        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or max_nodes < 1:
+            raise ValueError("max_nodes must be a positive integer")
+        self.max_depth = max_depth
+        self.max_nodes = max_nodes
+        self._current_depth: int = 0
+        self._node_count: int = 0
+
         # Instantiate resolvers and builders directly
-        self.type_resolver = TypeResolver()
+        self.reference_resolver = ReferenceResolver(max_depth=self.max_depth)
+        self.type_resolver = TypeResolver(
+            reference_resolver=self.reference_resolver,
+            max_depth=self.max_depth,
+            max_nodes=self.max_nodes,
+        )
         self.constraint_builder = ConstraintBuilder()
-        self.reference_resolver = ReferenceResolver()
         # Pass resolvers and method references as callbacks to CombinerHandler
         self.combiner_handler = CombinerHandler(
             type_resolver=self.type_resolver,
@@ -105,6 +150,10 @@ class PydanticModelBuilder(IModelBuilder[T]):
             field_info_builder=self._build_field_info,
             name_sanitizer=self._sanitize_field_name,
             model_registrar=self._register_model_for_rebuild,
+            ref_resolver_callback=self._resolve_ref_chain,
+            ref_building_context=self._building_ref_context,
+            model_cacher=self._cache_built_model,
+            node_budget_hook=self._charge_node,
         )
         self.base_model_type = base_model_type
         validated_predefined_models = self._validate_predefined_models(
@@ -143,6 +192,8 @@ class PydanticModelBuilder(IModelBuilder[T]):
         self._models_to_rebuild = set()
         self._forward_ref_names = {}
         self._forward_ref_counter = 0
+        self._current_depth = 0
+        self._node_count = 0
 
     @contextmanager
     def _build_scope(self) -> Iterator[None]:
@@ -158,6 +209,135 @@ class PydanticModelBuilder(IModelBuilder[T]):
             if is_top_level:
                 self._reset_build_state()
 
+    def _charge_node(self) -> None:
+        """Increment visited node counter and enforce max_nodes budget."""
+        self._node_count += 1
+        if self._node_count > self.max_nodes:
+            raise SchemaError(
+                f"Schema exceeds maximum allowed node expansions ({self.max_nodes})"
+            )
+
+    @contextmanager
+    def _enter_schema_node(self):
+        """Track schema recursion depth and total node expansions."""
+        if self._current_depth == 0 and self._build_depth == 0:
+            self._node_count = 0
+        self._charge_node()
+        if self._current_depth >= self.max_depth:
+            raise SchemaError(
+                f"Schema exceeds maximum allowed recursion depth ({self.max_depth})"
+            )
+        self._current_depth += 1
+        try:
+            yield
+        finally:
+            self._current_depth -= 1
+
+    @contextmanager
+    def _building_ref_context(self, refs: Iterable[str]):
+        """Mark refs as in-progress while building and always discard on exit."""
+        added = [r for r in refs if r not in self._building_models]
+        for r in added:
+            self._building_models.add(r)
+        try:
+            yield
+        finally:
+            for r in added:
+                self._building_models.discard(r)
+
+    def _cache_built_model(self, ref: str, model: Type[BaseModel]) -> None:
+        """Store a dynamically constructed model in the builder caches."""
+        self._model_cache[ref] = model
+        self._resolved_ref_types[ref] = model
+
+    def _resolve_ref_chain(
+        self, start_ref: str, root_schema: Dict[str, Any]
+    ) -> _RefResolution:
+        """Follow a $ref chain hop-by-hop, checking caches/predefined mappings at each hop."""
+        visited: List[str] = []
+        visited_set: Set[str] = set()
+        current_ref = start_ref
+
+        while True:
+            if not isinstance(current_ref, str) or not current_ref.startswith("#"):
+                raise ReferenceError("Only local references (#/...) are supported")
+
+            if current_ref in visited_set:
+                raise ReferenceError(f"Circular reference detected: {current_ref}")
+
+            self._charge_node()
+            if len(visited) >= self.max_depth:
+                raise SchemaError(
+                    f"Schema exceeds maximum allowed recursion depth ({self.max_depth})"
+                )
+
+            if current_ref in self._ref_type_cache:
+                return _RefResolution(
+                    hit=True,
+                    terminal_ref=current_ref,
+                    ref_chain=visited + [current_ref],
+                    value=self._ref_type_cache[current_ref],
+                    is_predefined_ref=True,
+                    is_predefined=current_ref in self._predefined_refs,
+                )
+
+            if current_ref in self._building_models:
+                if current_ref in self._model_cache:
+                    return _RefResolution(
+                        hit=True,
+                        terminal_ref=current_ref,
+                        ref_chain=visited + [current_ref],
+                        value=self._model_cache[current_ref],
+                        is_building=True,
+                        is_predefined=current_ref in self._predefined_models,
+                    )
+                return _RefResolution(
+                    hit=True,
+                    terminal_ref=current_ref,
+                    ref_chain=visited + [current_ref],
+                    value=self._get_forward_ref(current_ref),
+                    is_building=True,
+                )
+
+            if current_ref in self._model_cache:
+                value = self._model_cache[current_ref]
+                is_predefined = current_ref in self._predefined_models
+                return _RefResolution(
+                    hit=True,
+                    terminal_ref=current_ref,
+                    ref_chain=visited + [current_ref],
+                    value=value,
+                    is_predefined=is_predefined,
+                )
+
+            if current_ref in self._resolved_ref_types:
+                return _RefResolution(
+                    hit=True,
+                    terminal_ref=current_ref,
+                    ref_chain=visited + [current_ref],
+                    value=self._resolved_ref_types[current_ref],
+                )
+
+            visited.append(current_ref)
+            visited_set.add(current_ref)
+
+            target = self.reference_resolver.resolve_pointer(current_ref, root_schema)
+            if isinstance(target, dict) and "$ref" in target:
+                current_ref = target["$ref"]
+                continue
+
+            if not isinstance(target, dict):
+                raise ReferenceError(
+                    f"Resolved reference '{current_ref}' must be a schema object, got {type(target).__name__}"
+                )
+
+            return _RefResolution(
+                hit=False,
+                terminal_ref=current_ref,
+                ref_chain=visited,
+                schema=target,
+            )
+
     def _get_forward_ref(self, ref: str) -> ForwardRef:
         """Return a safe, generated ForwardRef placeholder for an in-progress $ref."""
         placeholder = self._forward_ref_names.get(ref)
@@ -172,15 +352,31 @@ class PydanticModelBuilder(IModelBuilder[T]):
         if not model.__pydantic_complete__:
             self._models_to_rebuild.add(model)
 
+    @classmethod
+    def _contains_forward_ref(cls, tp: Any, name: str) -> bool:
+        """Return True if type annotation tp contains ForwardRef(name)."""
+        if isinstance(tp, ForwardRef):
+            return tp.__forward_arg__ == name
+        for arg in get_args(tp):
+            if cls._contains_forward_ref(arg, name):
+                return True
+        return False
+
     def _rebuild_pending_models(self) -> None:
         """Rebuild all pending models using generated forward-ref placeholders."""
         if self._building_models or not self._models_to_rebuild:
             return
 
-        namespace: Dict[str, Any] = {
-            placeholder: self._model_cache.get(ref, Any)
-            for ref, placeholder in self._forward_ref_names.items()
-        }
+        namespace: Dict[str, Any] = {}
+        for ref, placeholder in self._forward_ref_names.items():
+            if ref in self._model_cache:
+                namespace[placeholder] = self._model_cache[ref]
+            elif ref in self._resolved_ref_types and not self._contains_forward_ref(
+                self._resolved_ref_types[ref], placeholder
+            ):
+                namespace[placeholder] = self._resolved_ref_types[ref]
+            else:
+                namespace[placeholder] = Any
         for model in self._models_to_rebuild:
             model.model_rebuild(_types_namespace=namespace)
         self._models_to_rebuild.clear()
@@ -261,12 +457,15 @@ class PydanticModelBuilder(IModelBuilder[T]):
         ref_parts = ref.split("/")
         return ref_parts[-1] if ref_parts else "DynamicModel"
 
-    def _create_predefined_type_root_model(self, ref: str) -> Type[T]:
+    def _create_predefined_type_root_model(
+        self, ref: str, value_type: Any = None
+    ) -> Type[T]:
         """Wrap a predefined non-model ref type into a RootModel for top-level $ref schemas."""
         cached_model = self._predefined_ref_root_models.get(ref)
         if cached_model is not None:
             return cached_model
-        value_type = self._ref_type_cache[ref]
+        if value_type is None:
+            value_type = self._ref_type_cache[ref]
         title = self._get_ref_title(ref)
         model = type(title, (RootModel[value_type],), {})
         self._predefined_ref_root_models[ref] = model
@@ -314,198 +513,207 @@ class PydanticModelBuilder(IModelBuilder[T]):
         populate_by_name: bool = False,
         _schema_ref: Optional[str] = None,
     ) -> Type[T]:
-        if root_schema is None:
-            root_schema = schema
+        with self._enter_schema_node():
+            if root_schema is None:
+                root_schema = schema
 
-        # Store the original ref if present for tracking
-        # Use the passed ref or extract from schema
-        original_ref = _schema_ref or schema.get("$ref")
-        added_to_building = False
+            # Store the original ref if present for tracking
+            # Use the passed ref or extract from schema
+            original_ref = _schema_ref or schema.get("$ref")
+            tracked_refs: List[str] = []
 
-        try:
-            # Handle references
+            # Handle references hop-by-hop so predefined mappings/caches apply at every hop
             if "$ref" in schema:
-                # Check if we've already built this model
-                if original_ref in self._model_cache:
-                    return self._model_cache[original_ref]
-                if original_ref in self._ref_type_cache:
-                    predefined_model = self._create_predefined_type_root_model(original_ref)
-                    self._model_cache[original_ref] = predefined_model
-                    return predefined_model
+                res = self._resolve_ref_chain(schema["$ref"], root_schema)
+                if res.hit:
+                    if res.is_predefined_ref:
+                        return self._create_predefined_type_root_model(
+                            res.terminal_ref, value_type=res.value
+                        )
+                    return res.value
 
-                # Mark this ref as being built
-                if original_ref and original_ref not in self._building_models:
-                    self._building_models.add(original_ref)
-                    added_to_building = True
+                tracked_refs = list(
+                    dict.fromkeys(
+                        ([original_ref] if original_ref else []) + res.ref_chain
+                    )
+                )
+                schema = res.schema  # type: ignore[assignment]
 
-                schema = self.reference_resolver.resolve_ref(
-                    schema["$ref"],
-                    schema,
-                    root_schema,
+            with self._building_ref_context(tracked_refs):
+                # Handle combiners
+                if "allOf" in schema:
+                    result = self.combiner_handler.handle_all_of(
+                        schema["allOf"],
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                    if original_ref or tracked_refs:
+                        all_refs = list(
+                            dict.fromkeys(
+                                ([original_ref] if original_ref else []) + tracked_refs
+                            )
+                        )
+                        if isinstance(result, type) and issubclass(result, BaseModel):
+                            for r in all_refs:
+                                self._model_cache[r] = result
+                        for r in all_refs:
+                            self._building_models.discard(r)
+                    self._rebuild_pending_models()
+                    return result
+                if "anyOf" in schema:
+                    result = self.combiner_handler.handle_any_of(
+                        schema["anyOf"],
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                    for r in ([original_ref] if original_ref else []) + tracked_refs:
+                        self._building_models.discard(r)
+                    self._rebuild_pending_models()
+                    return result
+                if "oneOf" in schema:
+                    result = self.combiner_handler.handle_one_of(
+                        schema["oneOf"],
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                    if original_ref or tracked_refs:
+                        all_refs = list(
+                            dict.fromkeys(
+                                ([original_ref] if original_ref else []) + tracked_refs
+                            )
+                        )
+                        if isinstance(result, type) and issubclass(result, BaseModel):
+                            for r in all_refs:
+                                self._model_cache[r] = result
+                        for r in all_refs:
+                            self._building_models.discard(r)
+                    self._rebuild_pending_models()
+                    return result
+
+                # Handle top-level arrays
+                if schema.get("type") == "array":
+                    model = self._create_array_root_model(
+                        schema, root_schema, allow_undefined_array_items, original_ref
+                    )
+                    for r in tracked_refs:
+                        self._model_cache[r] = model
+                        self._building_models.discard(r)
+                    self._rebuild_pending_models()
+                    return model
+
+                # Handle top-level scalars
+                # We check for explicit scalar types or enum/const
+                schema_type = schema.get("type")
+                is_scalar = (
+                    (
+                        isinstance(schema_type, str)
+                        and schema_type in ("string", "integer", "number", "boolean", "null")
+                    )
+                    or (
+                        isinstance(schema_type, list)
+                        and "object" not in schema_type
+                        and "array" not in schema_type
+                    )
+                    or "enum" in schema
+                    or "const" in schema
                 )
 
-            return self._create_model_from_resolved_schema(
-                schema=schema,
-                root_schema=root_schema,
-                allow_undefined_array_items=allow_undefined_array_items,
-                allow_undefined_type=allow_undefined_type,
-                populate_by_name=populate_by_name,
-                original_ref=original_ref,
-            )
-        finally:
-            if added_to_building and original_ref:
-                self._building_models.discard(original_ref)
+                if is_scalar:
+                    model = self._create_scalar_root_model(
+                        schema,
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        original_ref,
+                    )
+                    for r in tracked_refs:
+                        self._model_cache[r] = model
+                        self._building_models.discard(r)
+                    self._rebuild_pending_models()
+                    return model
 
-    def _create_model_from_resolved_schema(
-        self,
-        schema: Dict[str, Any],
-        root_schema: Dict[str, Any],
-        allow_undefined_array_items: bool,
-        allow_undefined_type: bool,
-        populate_by_name: bool,
-        original_ref: Optional[str],
-    ) -> Type[T]:
-        # Handle combiners
-        if "allOf" in schema:
-            result = self.combiner_handler.handle_all_of(
-                schema["allOf"],
-                root_schema,
-                allow_undefined_array_items,
-                allow_undefined_type,
-                populate_by_name,
-            )
-            if original_ref:
-                if isinstance(result, type) and issubclass(result, BaseModel):
-                    self._model_cache[original_ref] = result
-                self._building_models.discard(original_ref)
-            self._rebuild_pending_models()
-            return result
-        if "anyOf" in schema:
-            result = self.combiner_handler.handle_any_of(
-                schema["anyOf"],
-                root_schema,
-                allow_undefined_array_items,
-                allow_undefined_type,
-                populate_by_name,
-            )
-            if original_ref:
-                self._building_models.discard(original_ref)
-            self._rebuild_pending_models()
-            return result
-        if "oneOf" in schema:
-            result = self.combiner_handler.handle_one_of(
-                schema["oneOf"],
-                root_schema,
-                allow_undefined_array_items,
-                allow_undefined_type,
-                populate_by_name
-            )
-            if original_ref:
-                if isinstance(result, type) and issubclass(result, BaseModel):
-                    self._model_cache[original_ref] = result
-                self._building_models.discard(original_ref)
-            self._rebuild_pending_models()
-            return result
+                # Get model properties
+                # If this schema is referenced, use the ref name as the title if no title is provided
+                if original_ref and "title" not in schema:
+                    ref_parts = original_ref.split("/")
+                    title = ref_parts[-1] if ref_parts else "DynamicModel"
+                else:
+                    title = schema.get("title", "DynamicModel")
+                description = schema.get("description")
+                properties = schema.get("properties", {})
+                required = schema.get("required", [])
 
-        # Handle top-level arrays
-        if schema.get("type") == "array":
-            return self._create_array_root_model(
-                schema, root_schema, allow_undefined_array_items, original_ref
-            )
+                # Extract model-level json_schema_extra
+                model_extra = {
+                    key: value
+                    for key, value in schema.items()
+                    if key not in self.STANDARD_MODEL_PROPERTIES
+                }
 
-        # Handle top-level scalars
-        # We check for explicit scalar types or enum/const
-        schema_type = schema.get("type")
-        is_scalar = (
-            (
-                isinstance(schema_type, str)
-                and schema_type in ("string", "integer", "number", "boolean", "null")
-            )
-            or (
-                isinstance(schema_type, list)
-                and "object" not in schema_type
-                and "array" not in schema_type
-            )
-            or "enum" in schema
-            or "const" in schema
-        )
+                # Build field definitions
+                fields = {}
+                for field_name, field_schema in properties.items():
+                    field_type = self._get_field_type(
+                        field_schema,
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                    model_field_name, alias = self._sanitize_field_name(
+                        field_name, set(properties)
+                    )
+                    field_info = self._build_field_info(
+                        field_schema, field_name in required, alias=alias
+                    )
+                    fields[model_field_name] = (field_type, field_info)
 
-        if is_scalar:
-            return self._create_scalar_root_model(
-                schema,
-                root_schema,
-                allow_undefined_array_items,
-                allow_undefined_type,
-                original_ref,
-            )
+                # Create the model with or without json_schema_extra
+                if model_extra:
+                    # Create a dynamic base class with the config
+                    class DynamicBase(self.base_model_type):
+                        model_config = ConfigDict(
+                            json_schema_extra=model_extra,
+                            populate_by_name=populate_by_name,
+                        )
 
-        # Get model properties
-        # If this schema is referenced, use the ref name as the title if no title is provided
-        if original_ref and "title" not in schema:
-            ref_parts = original_ref.split("/")
-            title = ref_parts[-1] if ref_parts else "DynamicModel"
-        else:
-            title = schema.get("title", "DynamicModel")
-        description = schema.get("description")
-        properties = schema.get("properties", {})
-        required = schema.get("required", [])
+                    model = create_model(title, __base__=DynamicBase, **fields)
+                else:
+                    model = create_model(
+                        title,
+                        __base__=self.base_model_type,
+                        __config__=ConfigDict(populate_by_name=populate_by_name),
+                        **fields,
+                    )
 
-        # Extract model-level json_schema_extra
-        model_extra = {
-            key: value
-            for key, value in schema.items()
-            if key not in self.STANDARD_MODEL_PROPERTIES
-        }
+                if description:
+                    model.__doc__ = description
 
-        # Build field definitions
-        fields = {}
-        for field_name, field_schema in properties.items():
-            field_type = self._get_field_type(
-                field_schema,
-                root_schema,
-                allow_undefined_array_items,
-                allow_undefined_type,
-                populate_by_name,
-            )
-            model_field_name, alias = self._sanitize_field_name(field_name, set(properties))
-            field_info = self._build_field_info(field_schema, field_name in required, alias=alias)
-            fields[model_field_name] = (field_type, field_info)
-
-        # Create the model with or without json_schema_extra
-        if model_extra:
-            # Create a dynamic base class with the config
-            class DynamicBase(self.base_model_type):
-                model_config = ConfigDict(
-                    json_schema_extra=model_extra,
-                    populate_by_name=populate_by_name,
+                # Cache the model if it was referenced
+                all_refs = list(
+                    dict.fromkeys(
+                        ([original_ref] if original_ref else []) + tracked_refs
+                    )
                 )
+                if all_refs:
+                    for r in all_refs:
+                        self._model_cache[r] = model
+                        self._building_models.discard(r)
+                    # Mark model for rebuild after all models are created
+                    self._models_to_rebuild.add(model)
+                elif not model.__pydantic_complete__:
+                    self._models_to_rebuild.add(model)
 
-            model = create_model(title, __base__=DynamicBase, **fields)
-        else:
-            model = create_model(
-                title,
-                __base__=self.base_model_type,
-                __config__=ConfigDict(populate_by_name=populate_by_name),
-                **fields,
-            )
+                # If this is the top-level call (no models being built), rebuild all models
+                self._rebuild_pending_models()
 
-        if description:
-            model.__doc__ = description
-
-        # Cache the model if it was referenced
-        if original_ref:
-            self._model_cache[original_ref] = model
-            # Remove from building set
-            self._building_models.discard(original_ref)
-            # Mark model for rebuild after all models are created
-            self._models_to_rebuild.add(model)
-        elif not model.__pydantic_complete__:
-            self._models_to_rebuild.add(model)
-
-        # If this is the top-level call (no models being built), rebuild all models
-        self._rebuild_pending_models()
-
-        return model
+                return model
 
     def _create_array_root_model(
         self,
@@ -689,61 +897,42 @@ class PydanticModelBuilder(IModelBuilder[T]):
         populate_by_name: bool = False,
     ) -> Any:
         """Resolves the Python type for a field schema."""
-        # Store the original ref if present
-        original_ref = field_schema.get("$ref")
+        with self._enter_schema_node():
+            # Store the original ref if present
+            original_ref = field_schema.get("$ref")
 
-        if "$ref" in field_schema:
-            if original_ref in self._ref_type_cache:
-                return self._ref_type_cache[original_ref]
+            if "$ref" in field_schema:
+                res = self._resolve_ref_chain(field_schema["$ref"], root_schema)
+                if res.hit:
+                    return res.value
 
-            # Check if this reference is already being built (recursive reference)
-            if original_ref in self._building_models:
-                # Return cached model if available
-                if original_ref in self._model_cache:
-                    return self._model_cache[original_ref]
-                # Return a generated ForwardRef placeholder so schema names
-                # are never evaluated as Python expressions by Pydantic.
-                return self._get_forward_ref(original_ref)
+                tracked_refs = res.ref_chain
+                with self._building_ref_context(tracked_refs):
+                    field_type = self._resolve_field_schema_type(
+                        res.schema,  # type: ignore[arg-type]
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                        original_ref,
+                    )
 
-            # Check if we've already built this model or resolved this ref
-            if original_ref in self._model_cache:
-                return self._model_cache[original_ref]
-            if original_ref in self._resolved_ref_types:
-                return self._resolved_ref_types[original_ref]
+                # Cache non-model types too (combiners, arrays, enums, primitives),
+                # otherwise later refs to the same definition resolve to a forward ref
+                for r in tracked_refs:
+                    if isinstance(field_type, type) and issubclass(field_type, BaseModel):
+                        self._model_cache[r] = field_type
+                    self._resolved_ref_types[r] = field_type
+                self._rebuild_pending_models()
+                return field_type
 
-            # Mark this ref as being built before resolving
-            self._building_models.add(original_ref)
-
-            try:
-                resolved_schema = self.reference_resolver.resolve_ref(
-                    field_schema["$ref"], field_schema, root_schema
-                )
-                field_type = self._resolve_field_schema_type(
-                    resolved_schema,
-                    root_schema,
-                    allow_undefined_array_items,
-                    allow_undefined_type,
-                    populate_by_name,
-                    original_ref,
-                )
-            finally:
-                self._building_models.discard(original_ref)
-
-            # Cache non-model types too (combiners, arrays, enums, primitives),
-            # otherwise later refs to the same definition resolve to a forward ref
-            if isinstance(field_type, type) and issubclass(field_type, BaseModel):
-                self._model_cache[original_ref] = field_type
-            self._resolved_ref_types[original_ref] = field_type
-            self._rebuild_pending_models()
-            return field_type
-
-        return self._resolve_field_schema_type(
-            field_schema,
-            root_schema,
-            allow_undefined_array_items,
-            allow_undefined_type,
-            populate_by_name,
-        )
+            return self._resolve_field_schema_type(
+                field_schema,
+                root_schema,
+                allow_undefined_array_items,
+                allow_undefined_type,
+                populate_by_name,
+            )
 
     def _resolve_field_schema_type(
         self,
@@ -762,6 +951,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
+                populate_by_name,
             )
         if "anyOf" in field_schema:
             return self.combiner_handler.handle_any_of(
@@ -769,6 +959,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
+                populate_by_name,
             )
         if "oneOf" in field_schema:
             return self.combiner_handler.handle_one_of(
@@ -776,10 +967,83 @@ class PydanticModelBuilder(IModelBuilder[T]):
                 root_schema,
                 allow_undefined_array_items,
                 allow_undefined_type,
+                populate_by_name,
             )
 
+        # Handle list-typed unions (e.g. ["array", "null"], ["object", "null"])
+        # through _get_field_type so caching, cycle detection, predefined models/refs,
+        # and depth/node limits apply instead of bypassing into TypeResolver.
+        schema_type = field_schema.get("type")
+        if isinstance(schema_type, list):
+            deduped_types = []
+            for t in schema_type:
+                if t not in deduped_types:
+                    deduped_types.append(t)
+            schema_type = deduped_types
+            if "null" in schema_type:
+                other_types = [t for t in schema_type if t != "null"]
+                if len(other_types) == 0:
+                    return type(None)
+                if len(other_types) == 1:
+                    return Optional[
+                        self._get_field_type(
+                            {**field_schema, "type": other_types[0]},
+                            root_schema,
+                            allow_undefined_array_items,
+                            allow_undefined_type,
+                            populate_by_name,
+                        )
+                    ]
+                resolved_types = [
+                    self._get_field_type(
+                        {**field_schema, "type": t},
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                    for t in other_types
+                ]
+                return Optional[Union[tuple(resolved_types)]]
+            else:
+                if len(schema_type) == 0:
+                    from .exceptions import TypeError as JsonSchemaTypeError
+
+                    raise JsonSchemaTypeError("Type list cannot be empty")
+                if len(schema_type) == 1:
+                    return self._get_field_type(
+                        {**field_schema, "type": schema_type[0]},
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                resolved_types = [
+                    self._get_field_type(
+                        {**field_schema, "type": t},
+                        root_schema,
+                        allow_undefined_array_items,
+                        allow_undefined_type,
+                        populate_by_name,
+                    )
+                    for t in schema_type
+                ]
+                return Union[tuple(resolved_types)]
+
+        # Infer object/array type when omitted so inferred schemas do not bypass
+        # caching, cycle detection, predefined models/refs, and depth/node limits.
+        if (
+            schema_type is None
+            and "enum" not in field_schema
+            and "const" not in field_schema
+        ):
+            if "properties" in field_schema:
+                schema_type = "object"
+            elif "items" in field_schema:
+                schema_type = "array"
+
         # Handle arrays by recursively processing items
-        if field_schema.get("type") == "array":
+        if schema_type == "array":
             items_schema = field_schema.get("items")
             if not items_schema:
                 if allow_undefined_array_items:
@@ -804,7 +1068,7 @@ class PydanticModelBuilder(IModelBuilder[T]):
             return List[item_type]
 
         # Handle nested objects by recursively creating models
-        if field_schema.get("type") == "object" and "properties" in field_schema:
+        if schema_type == "object" and "properties" in field_schema:
             # Build the model and cache/cleanup if we tracked this ref
             # Pass the original ref so the model can be named correctly
             model = self.create_pydantic_model(

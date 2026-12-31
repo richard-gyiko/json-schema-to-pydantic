@@ -1,4 +1,5 @@
-from typing import Annotated, Any, Callable, Dict, List, Literal, Optional, Type, Union
+from contextlib import nullcontext
+from typing import Annotated, Any, Callable, Dict, Iterable, List, Literal, Optional, Type, Union
 
 from pydantic import (
     BaseModel,
@@ -9,7 +10,7 @@ from pydantic import (
     create_model,
 )
 
-from .exceptions import CombinerError
+from .exceptions import CombinerError, ReferenceError
 from .interfaces import (
     ICombinerHandler,
     IConstraintBuilder,
@@ -30,6 +31,10 @@ class CombinerHandler(ICombinerHandler):
         field_info_builder: Callable,
         name_sanitizer: Callable,
         model_registrar: Optional[Callable[[Type[BaseModel]], None]] = None,
+        ref_resolver_callback: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
+        ref_building_context: Optional[Callable[[Iterable[str]], Any]] = None,
+        model_cacher: Optional[Callable[[str, Type[BaseModel]], None]] = None,
+        node_budget_hook: Optional[Callable[[], None]] = None,
     ):
         # Store injected dependencies
         self.type_resolver = type_resolver
@@ -40,6 +45,14 @@ class CombinerHandler(ICombinerHandler):
         self.field_info_builder = field_info_builder
         self.name_sanitizer = name_sanitizer
         self.model_registrar = model_registrar
+        self.ref_resolver_callback = ref_resolver_callback
+        self.ref_building_context = ref_building_context
+        self.model_cacher = model_cacher
+        self.node_budget_hook = node_budget_hook
+
+    def _charge_node(self) -> None:
+        if self.node_budget_hook is not None:
+            self.node_budget_hook()
 
     def handle_all_of(
         self,
@@ -48,23 +61,51 @@ class CombinerHandler(ICombinerHandler):
         allow_undefined_array_items: bool = False,
         allow_undefined_type: bool = False,
         populate_by_name: bool = False,
-    ) -> Type[BaseModel]:
+    ) -> Any:
         """Combines multiple schemas with AND logic."""
         if not schemas:
             raise CombinerError("allOf must contain at least one schema")
 
         merged_properties = {}
         required_fields = set()
+        predefined_bases: List[Type[BaseModel]] = []
 
         for schema in schemas:
+            self._charge_node()
             if not isinstance(schema, dict):
                 raise CombinerError(f"Invalid schema in allOf: {schema}")
 
             # Resolve top-level $ref
             if "$ref" in schema:
-                schema = self.reference_resolver.resolve_ref(
-                    schema["$ref"], schema, root_schema
-                )
+                if self.ref_resolver_callback is not None:
+                    res = self.ref_resolver_callback(schema["$ref"], root_schema)
+                    if res.is_building:
+                        raise ReferenceError(
+                            f"Circular reference detected: {res.terminal_ref}"
+                        )
+                    if res.is_predefined:
+                        if res.is_predefined_ref:
+                            if len(schemas) == 1:
+                                return res.value
+                            raise CombinerError(
+                                f"Cannot merge non-object predefined ref '{res.terminal_ref}' in allOf"
+                            )
+                        if isinstance(res.value, type) and issubclass(res.value, BaseModel):
+                            if len(schemas) == 1:
+                                return res.value
+                            if res.value not in predefined_bases:
+                                predefined_bases.append(res.value)
+                            continue
+                    if res.schema is not None:
+                        schema = res.schema
+                    else:
+                        schema = self.reference_resolver.resolve_ref(
+                            res.terminal_ref, schema, root_schema
+                        )
+                else:
+                    schema = self.reference_resolver.resolve_ref(
+                        schema["$ref"], schema, root_schema
+                    )
 
             properties = schema.get("properties", {})
             required = schema.get("required", [])
@@ -96,11 +137,26 @@ class CombinerHandler(ICombinerHandler):
             field_info = self.field_info_builder(prop_schema, name in required_fields, alias=alias)
             field_definitions[sanitized_name] = (field_type, field_info)
 
-        model = create_model(
-            "AllOfModel",
-            __config__=ConfigDict(extra="forbid", populate_by_name=populate_by_name),
-            **field_definitions,
-        )
+        if predefined_bases:
+            if len(predefined_bases) == 1 and not field_definitions:
+                return predefined_bases[0]
+
+            class AllOfBase(*predefined_bases):  # type: ignore[misc]
+                model_config = ConfigDict(
+                    extra="forbid", populate_by_name=populate_by_name
+                )
+
+            model = create_model(
+                "AllOfModel",
+                __base__=AllOfBase,
+                **field_definitions,
+            )
+        else:
+            model = create_model(
+                "AllOfModel",
+                __config__=ConfigDict(extra="forbid", populate_by_name=populate_by_name),
+                **field_definitions,
+            )
         if self.model_registrar is not None:
             self.model_registrar(model)
         return model
@@ -122,13 +178,8 @@ class CombinerHandler(ICombinerHandler):
             if not isinstance(schema, dict):
                 raise CombinerError(f"Invalid schema in anyOf: {schema}")
 
-            # Resolve $ref if present
-            if "$ref" in schema:
-                schema = self.reference_resolver.resolve_ref(
-                    schema["$ref"], schema, root_schema
-                )
-
-            # Use the recursive_field_builder callback to resolve the type
+            # Let recursive_field_builder handle $ref resolution so caching,
+            # cycle detection, predefined models/refs, and depth limits apply.
             resolved_type = self.recursive_field_builder(
                 schema,
                 root_schema,
@@ -201,9 +252,26 @@ class CombinerHandler(ICombinerHandler):
             # Resolve $ref if present
             resolved = schema
             if "$ref" in schema:
-                resolved = self.reference_resolver.resolve_ref(
-                    schema["$ref"], schema, root_schema
-                )
+                if self.ref_resolver_callback is not None:
+                    res = self.ref_resolver_callback(schema["$ref"], root_schema)
+                    # Predefined models/refs and recursive in-progress refs must
+                    # go through _handle_union -> recursive_field_builder so
+                    # predefined types and ForwardRefs are preserved.
+                    if res.is_predefined or res.is_building:
+                        return False
+                    if res.schema is not None:
+                        resolved = res.schema
+                    else:
+                        resolved = self.reference_resolver.resolve_ref(
+                            res.terminal_ref, schema, root_schema
+                        )
+                else:
+                    resolved = self.reference_resolver.resolve_ref(
+                        schema["$ref"], schema, root_schema
+                    )
+
+            if not isinstance(resolved, dict):
+                return False
 
             # Must have properties with a type const
             properties = resolved.get("properties", {})
@@ -225,16 +293,41 @@ class CombinerHandler(ICombinerHandler):
         variant_models = {}
 
         for variant_schema in schemas:
+            self._charge_node()
             if not isinstance(variant_schema, dict):
                 raise CombinerError(f"Invalid schema in oneOf: {variant_schema}")
 
             # Resolve $ref if present at the variant level
             ref_path = None
+            ref_chain: List[str] = []
             if "$ref" in variant_schema:
                 ref_path = variant_schema["$ref"]
-                variant_schema = self.reference_resolver.resolve_ref(
-                    ref_path, variant_schema, root_schema
-                )
+                if self.ref_resolver_callback is not None:
+                    res = self.ref_resolver_callback(ref_path, root_schema)
+                    ref_chain = res.ref_chain
+                    if (
+                        res.hit
+                        and not res.is_building
+                        and isinstance(res.value, type)
+                        and issubclass(res.value, BaseModel)
+                    ):
+                        resolved = self.reference_resolver.resolve_ref(
+                            res.terminal_ref, variant_schema, root_schema
+                        )
+                        type_const = resolved.get("properties", {}).get("type", {}).get("const")
+                        variant_models[type_const] = res.value
+                        continue
+                    variant_schema = (
+                        res.schema
+                        if res.schema is not None
+                        else self.reference_resolver.resolve_ref(
+                            res.terminal_ref, variant_schema, root_schema
+                        )
+                    )
+                else:
+                    variant_schema = self.reference_resolver.resolve_ref(
+                        ref_path, variant_schema, root_schema
+                    )
 
             properties = variant_schema.get("properties", {})
             type_const = properties.get("type", {}).get("const")
@@ -243,47 +336,60 @@ class CombinerHandler(ICombinerHandler):
             fields = {}
             required = variant_schema.get("required", [])
 
-            for name, prop_schema in properties.items():
-                if name == "type":
-                    description = prop_schema.get("description")
-                    fields[name] = (
-                        Literal[type_const],
-                        Field(default=type_const, description=description),
-                    )
-                elif "oneOf" in prop_schema:
-                    sanitized_name, alias = self.name_sanitizer(name, set(properties))
-                    field_type = self.recursive_field_builder(
-                        prop_schema,
-                        root_schema,
-                        allow_undefined_array_items,
-                        allow_undefined_type,
-                        populate_by_name,
-                    )
-                    field_info = self.field_info_builder(prop_schema, name in required, alias=alias)
-                    fields[sanitized_name] = (field_type, field_info)
-                elif name != "type":
-                    sanitized_name, alias = self.name_sanitizer(name, set(properties))
-                    field_type = self.recursive_field_builder(
-                        prop_schema,
-                        root_schema,
-                        allow_undefined_array_items,
-                        allow_undefined_type,
-                        populate_by_name,
-                    )
-                    field_info = self.field_info_builder(prop_schema, name in required, alias=alias)
-                    fields[sanitized_name] = (field_type, field_info)
-
-            # Use the name from the $ref if available, otherwise generate one
-            if ref_path:
-                model_name = ref_path.split("/")[-1]
-            else:
-                model_name = f"Variant_{type_const}"
-
-            variant_model = create_model(
-                model_name,
-                __config__=ConfigDict(extra="forbid", populate_by_name=populate_by_name),
-                **fields,
+            building_ctx = (
+                self.ref_building_context(ref_chain or [ref_path])
+                if ref_path and self.ref_building_context is not None
+                else nullcontext()
             )
+            with building_ctx:
+                for name, prop_schema in properties.items():
+                    if name == "type":
+                        description = prop_schema.get("description")
+                        fields[name] = (
+                            Literal[type_const],
+                            Field(default=type_const, description=description),
+                        )
+                    elif "oneOf" in prop_schema:
+                        sanitized_name, alias = self.name_sanitizer(name, set(properties))
+                        field_type = self.recursive_field_builder(
+                            prop_schema,
+                            root_schema,
+                            allow_undefined_array_items,
+                            allow_undefined_type,
+                            populate_by_name,
+                        )
+                        field_info = self.field_info_builder(
+                            prop_schema, name in required, alias=alias
+                        )
+                        fields[sanitized_name] = (field_type, field_info)
+                    elif name != "type":
+                        sanitized_name, alias = self.name_sanitizer(name, set(properties))
+                        field_type = self.recursive_field_builder(
+                            prop_schema,
+                            root_schema,
+                            allow_undefined_array_items,
+                            allow_undefined_type,
+                            populate_by_name,
+                        )
+                        field_info = self.field_info_builder(
+                            prop_schema, name in required, alias=alias
+                        )
+                        fields[sanitized_name] = (field_type, field_info)
+
+                # Use the name from the $ref if available, otherwise generate one
+                if ref_path:
+                    model_name = ref_path.split("/")[-1]
+                else:
+                    model_name = f"Variant_{type_const}"
+
+                variant_model = create_model(
+                    model_name,
+                    __config__=ConfigDict(extra="forbid", populate_by_name=populate_by_name),
+                    **fields,
+                )
+            if ref_path and self.model_cacher is not None:
+                for cached_ref in ref_chain or [ref_path]:
+                    self.model_cacher(cached_ref, variant_model)
             if self.model_registrar is not None:
                 self.model_registrar(variant_model)
             variant_models[type_const] = variant_model
